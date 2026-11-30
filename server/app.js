@@ -3,10 +3,18 @@
 // aggregators the router has approved for a quote whose sender and receiver are the router itself.
 // The browser then calls BushidoRouter.executeSwap with the returned calldata.
 import express from 'express';
-import { createPublicClient, http, getAddress, isAddress } from 'viem';
+import { createPublicClient, fallback, http, getAddress, isAddress } from 'viem';
 import { base } from 'viem/chains';
 
-const RPC_URL = process.env.BASE_RPC_URL || 'https://mainnet.base.org';
+// Base RPCs tried in order; BASE_RPC_URL, if set, goes first.
+const RPC_URLS = [
+  ...(process.env.BASE_RPC_URL ? [process.env.BASE_RPC_URL] : []),
+  'https://mainnet.base.org',
+  'https://base-rpc.publicnode.com',
+  'https://base.drpc.org',
+  'https://base-mainnet.public.blastapi.io',
+  'https://base-pokt.nodies.app',
+];
 const BUSHIDO_ROUTER = '0x99977791B2634b669967CeDe05D213fe555b3546';
 const NATIVE = '0x0000000000000000000000000000000000000000';
 const EEEE = '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE';
@@ -27,7 +35,7 @@ const ROUTER_ABI = [
 ];
 const ERC20_DECIMALS = [{ type: 'function', name: 'decimals', stateMutability: 'view', inputs: [], outputs: [{ type: 'uint8' }] }];
 
-const client = createPublicClient({ chain: base, transport: http(RPC_URL) });
+const client = createPublicClient({ chain: base, transport: fallback(RPC_URLS.map((u) => http(u))) });
 const read = (functionName, args = []) => client.readContract({ address: BUSHIDO_ROUTER, abi: ROUTER_ABI, functionName, args });
 const same = (a, b) => typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
 const isNative = (t) => same(t, NATIVE);

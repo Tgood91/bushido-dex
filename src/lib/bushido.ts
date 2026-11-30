@@ -3,7 +3,15 @@
 // aggregators, charges the virtue-discounted protocol fee, and enforces minAmountOut.
 
 export const CHAIN_ID = 8453;
-export const RPC_URL = (import.meta.env?.VITE_BASE_RPC_URL as string | undefined) || 'https://mainnet.base.org';
+/** Base RPCs tried in order (viem fallback); VITE_BASE_RPC_URL, if set, goes first. Checked live 2026-11-30. */
+export const RPC_URLS: string[] = [
+  ...((import.meta.env?.VITE_BASE_RPC_URL as string | undefined) ? [import.meta.env.VITE_BASE_RPC_URL as string] : []),
+  'https://mainnet.base.org',
+  'https://base-rpc.publicnode.com',
+  'https://base.drpc.org',
+  'https://base-mainnet.public.blastapi.io',
+  'https://base-pokt.nodies.app',
+];
 export const EXPLORER = 'https://basescan.org';
 
 /** BushidoBaseAggregatorRouter proxy on Base mainnet (owner 0xBA39…b111, 7 aggregators baked in). */

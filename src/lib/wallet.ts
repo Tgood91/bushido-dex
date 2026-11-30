@@ -2,6 +2,7 @@ import {
   createPublicClient,
   createWalletClient,
   custom,
+  fallback,
   formatUnits,
   http,
   parseEventLogs,
@@ -10,7 +11,7 @@ import {
   type EIP1193Provider,
 } from 'viem';
 import { base } from 'viem/chains';
-import { BUSHIDO_ROUTER, ERC20_ABI, NATIVE, ROUTER_ABI, RPC_URL, type Token } from './bushido';
+import { BUSHIDO_ROUTER, ERC20_ABI, NATIVE, ROUTER_ABI, RPC_URLS, type Token } from './bushido';
 
 declare global {
   interface Window {
@@ -31,7 +32,7 @@ const BASE_PARAMS = {
   blockExplorerUrls: ['https://basescan.org'],
 };
 
-export const publicClient = createPublicClient({ chain: base, transport: http(RPC_URL) });
+export const publicClient = createPublicClient({ chain: base, transport: fallback(RPC_URLS.map((u) => http(u))) });
 
 export function getProvider() {
   return window.ethereum;
