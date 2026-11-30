@@ -16,11 +16,9 @@ virtue-discounted protocol fee, and enforces the user's minimum output on-chain.
 3. **Aggregator quotes** – only aggregators the router has approved are asked, with the Bushido router as
    sender and receiver. A quote is rejected unless it targets the approved aggregator itself, needs no native
    value, and has a minimum output.
-4. **Execute** – the wallet approves **the Bushido router** (never the aggregator) for the exact amount, the
-   swap is simulated, then `executeExternalSwap(aggregator, tokenIn, tokenOut, amountIn, minOut, user, deadline, calldata)`
+4. **Execute** – for ERC-20 input the wallet approves **the Bushido router** (never the aggregator) for the exact amount; native ETH is sent with the swap. The
+   swap is simulated, then `executeSwap(aggregator, tokenIn, tokenOut, amountIn, minOut, user, deadline, calldata)`
    is sent. The router takes the fee, calls the aggregator, checks `minOut`, and pays the user.
-
-Native ETH input is wrapped to WETH first (the Base router is ERC-20 only); output can't be native ETH.
 
 ## Aggregators
 
