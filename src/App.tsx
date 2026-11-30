@@ -4,7 +4,6 @@ import {
   Check,
   ChevronDown,
   CircleHelp,
-  ExternalLink,
   LayoutDashboard,
   LoaderCircle,
   ShieldCheck,
@@ -14,28 +13,22 @@ import {
   X,
   AlertCircle,
 } from 'lucide-react';
+import { formatUnits, parseUnits } from 'viem';
 import { useWallet } from './lib/useWallet';
-import { getQuotes, getRouterAddress, getTokenAddress } from './lib/router';
-import { executeSwap, approveToken } from './lib/wallet';
+import { getQuotes, type Quote, type QuoteResponse } from './lib/router';
+import { ensureRouterAllowance, swapThroughBushido, wrapEthIfNeeded } from './lib/wallet';
+import { AGGREGATORS, BUSHIDO_ROUTER, EXPLORER, TOKENS, type Token } from './lib/bushido';
 import { VIRTUES } from './lib/virtue';
 import './styles.css';
 
-type Token = { symbol: string; name: string; price: number; icon: string };
-
-const TOKEN_LIST: Token[] = [
-  { symbol: 'USDC', name: 'USD Coin', price: 1, icon: '◉' },
-  { symbol: 'ETH', name: 'Ethereum', price: 3451.32, icon: '◆' },
-  { symbol: 'AERO', name: 'Aerodrome', price: 1.23, icon: '✦' },
-  { symbol: 'VIRTUAL', name: 'Virtual Protocol', price: 2.18, icon: '◒' },
-];
-
-const ROUTERS = [
-  { id: '1inch', name: '1inch Aggregation', detail: 'Best execution', score: 9.8 },
-  { id: 'lifi', name: 'LI.FI Diamond', detail: 'Cross-chain fallback', score: 7.2 },
-  { id: '0x', name: '0x Protocol', detail: 'Base liquidity fallback', score: 6.0 },
-];
-
 const short = (a?: string) => (a ? `${a.slice(0, 6)}…${a.slice(-4)}` : '');
+const fmt = (raw: string | bigint | undefined, decimals: number, digits = 6) => {
+  if (raw === undefined) return '0';
+  const n = Number(formatUnits(BigInt(raw), decimals));
+  return n.toLocaleString(undefined, { maximumFractionDigits: digits });
+};
+// The Base router is ERC-20 only: native ETH can be sold (auto-wrapped) but output is WETH.
+const OUTPUT_TOKENS = TOKENS.filter((t) => !t.native);
 
 function Badge({ token }: { token: Token }) {
   return <span className="token-badge">{token.icon}</span>;
@@ -72,7 +65,7 @@ function TokenInput({
           <select
             value={token.symbol}
             onChange={(e) => {
-              const selected = TOKEN_LIST.find((t) => t.symbol === e.target.value);
+              const selected = TOKENS.find((t) => t.symbol === e.target.value);
               if (selected && onToken) onToken(selected);
             }}
           >
@@ -99,90 +92,120 @@ function TokenInput({
 
 export default function App() {
   const wallet = useWallet();
-  const [from, setFrom] = useState(TOKEN_LIST[0]);
-  const [to, setTo] = useState(TOKEN_LIST[1]);
+  const [from, setFrom] = useState<Token>(TOKENS[0]); // USDC
+  const [to, setTo] = useState<Token>(TOKENS[2]); // WETH
   const [amount, setAmount] = useState('');
   const [slippage, setSlippage] = useState('0.50');
-  const [router, setRouter] = useState('1inch');
   const [review, setReview] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [quotes, setQuotes] = useState<any[]>([]);
-  const [selectedQuote, setSelectedQuote] = useState<any>(null);
+  const [step, setStep] = useState('');
+  const [quoteRes, setQuoteRes] = useState<QuoteResponse | null>(null);
+  const [selectedQuote, setSelectedQuote] = useState<Quote | null>(null);
   const [txHash, setTxHash] = useState('');
   const [txStatus, setTxStatus] = useState<'pending' | 'success' | 'error' | null>(null);
   const [txError, setTxError] = useState('');
+  const [result, setResult] = useState<{ amountOut: bigint; feePaid: bigint } | null>(null);
   const [fetching, setFetching] = useState(false);
   const [quoteError, setQuoteError] = useState('');
 
-  const balance = wallet.balances[from.symbol];
-  const numeric = Number(amount) || 0;
-  const canSwap = wallet.address && wallet.isBase && numeric > 0;
+  const amountIn = useMemo(() => {
+    try {
+      return amount && Number(amount) > 0 ? parseUnits(amount, from.decimals) : 0n;
+    } catch {
+      return 0n;
+    }
+  }, [amount, from.decimals]);
+  const slippagePct = Math.min(Math.max(Number(slippage) || 0.5, 0.05), 5);
+  const sameToken = from.address === to.address;
+  const canSwap = Boolean(wallet.address && wallet.isBase && amountIn > 0n && selectedQuote && !quoteRes?.paused);
 
-  const output = useMemo(() => {
-    if (!selectedQuote) return '0';
-    const quo = selectedQuote.expectedOutput;
-    const num = typeof quo === 'string' ? parseFloat(quo.replace(/,/g, '')) : quo;
-    return isNaN(num) ? '0' : num.toString();
-  }, [selectedQuote]);
+  const output = selectedQuote ? fmt(selectedQuote.expectedOutput, to.decimals, 8) : '0';
 
   const fetchQuotes = useCallback(async () => {
-    if (!numeric || from.symbol === to.symbol) return;
+    if (amountIn === 0n || sameToken) return;
     setFetching(true);
     setQuoteError('');
     try {
-      const amountWei = (numeric * 10 ** 18).toFixed(0);
-      const q = await getQuotes(from.symbol, to.symbol, amountWei);
-      setQuotes(q);
-      if (q.length > 0) {
-        const best = q.find((qu) => qu.isBestRate) || q[0];
-        setSelectedQuote(best);
+      const res = await getQuotes({
+        tokenIn: from.address,
+        tokenOut: to.address,
+        amountIn,
+        user: wallet.address,
+        slippagePct,
+      });
+      setQuoteRes(res);
+      setSelectedQuote(res.quotes.find((q) => q.isBestRate) || res.quotes[0] || null);
+      if (res.quotes.length === 0) {
+        setQuoteError(
+          'No executable route. ' +
+            Object.entries(res.errors)
+              .map(([k, v]) => `${AGGREGATORS[k as keyof typeof AGGREGATORS]?.name || k}: ${v}`)
+              .join(' · '),
+        );
       }
     } catch (e) {
+      setQuoteRes(null);
+      setSelectedQuote(null);
       setQuoteError(e instanceof Error ? e.message : 'Failed to fetch quotes');
     } finally {
       setFetching(false);
     }
-  }, [numeric, from.symbol, to.symbol]);
+  }, [amountIn, sameToken, from.address, to.address, wallet.address, slippagePct]);
 
   useEffect(() => {
-    const timer = setTimeout(() => {
-      if (numeric > 0) fetchQuotes();
-    }, 1000);
+    setSelectedQuote(null);
+    if (amountIn === 0n) {
+      setQuoteRes(null);
+      return;
+    }
+    const timer = setTimeout(fetchQuotes, 800);
     return () => clearTimeout(timer);
-  }, [numeric, fetchQuotes]);
+  }, [amountIn, fetchQuotes]);
 
   const executeRoute = useCallback(async () => {
-    if (!selectedQuote) return;
+    if (!selectedQuote || !wallet.address) return;
     setLoading(true);
     setTxStatus('pending');
     setTxHash('');
     setTxError('');
-
+    setResult(null);
     try {
-      // Check allowance and approve if needed
-      if (from.symbol !== 'ETH') {
-        const tokenAddr = getTokenAddress(from.symbol);
-        const routerAddr = getRouterAddress(selectedQuote.routerId);
-        const approveTx = await approveToken(tokenAddr, routerAddr, amount);
-        console.log('Approval tx:', approveTx);
+      if (from.native) {
+        setStep('Wrapping ETH → WETH…');
+        await wrapEthIfNeeded(wallet.address, amountIn);
       }
-
-      // Execute swap
-      const routerAddr = getRouterAddress(selectedQuote.routerId);
-      const calldata = selectedQuote.calldata || '0x'; // Use calldata from quote or fallback
-      const value = from.symbol === 'ETH' ? (numeric * 10 ** 18).toFixed(0) : '0';
-
-      const tx = await executeSwap(routerAddr, calldata, value);
-      setTxHash(tx);
+      setStep(`Approving ${from.native ? 'WETH' : from.symbol} for the Bushido router…`);
+      await ensureRouterAllowance(wallet.address, from.address, amountIn);
+      setStep(`Swapping through the Bushido router via ${selectedQuote.routerName}…`);
+      const r = await swapThroughBushido({
+        owner: wallet.address,
+        aggregator: selectedQuote.aggregator,
+        tokenIn: from.address,
+        tokenOut: to.address,
+        amountIn,
+        minAmountOut: BigInt(selectedQuote.minOutput),
+        calldata: selectedQuote.calldata,
+      });
+      setTxHash(r.hash);
+      setResult({ amountOut: r.amountOut, feePaid: r.feePaid });
       setTxStatus('success');
+      wallet.refreshBalances();
     } catch (e) {
-      const msg = e instanceof Error ? e.message : 'Swap failed';
-      setTxError(msg);
+      setTxError(e instanceof Error ? e.message : 'Swap failed');
       setTxStatus('error');
     } finally {
+      setStep('');
       setLoading(false);
     }
-  }, [selectedQuote, from.symbol, amount]);
+  }, [selectedQuote, wallet, from, to.address, amountIn]);
+
+  const closeReview = () => {
+    setReview(false);
+    if (txStatus) {
+      setTxStatus(null);
+      setAmount('');
+    }
+  };
 
   return (
     <main>
@@ -193,10 +216,10 @@ export default function App() {
           <small>DEX</small>
         </div>
         <nav>
-          <button className="active">
+          <button>
             <LayoutDashboard /> Dashboard
           </button>
-          <button>
+          <button className="active">
             <ArrowDownUp /> Trade
           </button>
           <button>
@@ -214,7 +237,7 @@ export default function App() {
             <Settings /> Settings
           </button>
           <p>
-            <i /> All systems operational
+            <i /> Router {short(BUSHIDO_ROUTER)} {quoteRes?.paused ? 'paused' : 'live'}
           </p>
         </div>
       </aside>
@@ -224,7 +247,13 @@ export default function App() {
           <div>
             <p className="eyebrow">BASE / MAINNET</p>
             <h1>Trade with discipline.</h1>
-            <p className="muted">Governed by the Bushido Virtue Score. Live quotes via 1inch, LI.FI, 0x.</p>
+            <p className="muted">
+              Every swap executes through the Bushido router{' '}
+              <a href={`${EXPLORER}/address/${BUSHIDO_ROUTER}`} target="_blank" rel="noreferrer">
+                {short(BUSHIDO_ROUTER)}
+              </a>
+              , which controls the approved aggregators.
+            </p>
           </div>
           <button className="wallet-button" onClick={wallet.connect}>
             {wallet.address ? (
@@ -244,27 +273,32 @@ export default function App() {
             <AlertCircle size={16} /> Please switch to Base network
           </div>
         )}
+        {quoteRes?.paused && (
+          <div className="error">
+            <AlertCircle size={16} /> The Bushido router is paused by its owner.
+          </div>
+        )}
 
         <div className="grid">
           <section className="panel score">
             <div className="panel-title">BVS · Bushido Virtue Score</div>
             <div className="score-ring">
-              <strong>{selectedQuote?.virtueScore || 92}</strong>
-              <small>ROUTING</small>
+              <strong>{quoteRes ? quoteRes.feeBps : 30}</strong>
+              <small>BPS FEE</small>
             </div>
             <div className="virtues">
-              {VIRTUES.map(([name, , , , ]) => (
-                <div key={name}>
-                  <span>{name}</span>
-                  <b>{Math.round(Math.random() * 20 + 75)}</b>
+              {VIRTUES.map((v) => (
+                <div key={v.name}>
+                  <span>{v.name}</span>
+                  <b>{v.value}</b>
                   <i>
-                    <em style={{ width: `${Math.random() * 30 + 70}%` }} />
+                    <em style={{ width: `${v.value}%`, background: v.color }} />
                   </i>
                 </div>
               ))}
             </div>
             <p className="updated">
-              <i /> {txStatus === 'success' ? 'Confirmed' : 'Live streaming'}
+              <i /> {txStatus === 'success' ? 'Confirmed' : 'Live quotes'}
             </p>
           </section>
 
@@ -274,10 +308,10 @@ export default function App() {
                 <span className="swap-mark">◈</span>
                 <span>
                   <b>Spot swap</b>
-                  <small>Base · self-custodial execution</small>
+                  <small>Base · via Bushido router</small>
                 </span>
               </div>
-              <button>
+              <button onClick={() => setAmount('')}>
                 <X size={18} />
               </button>
             </div>
@@ -287,14 +321,15 @@ export default function App() {
               token={from}
               amount={amount}
               onAmount={setAmount}
-              balance={(wallet.balances[from.symbol] || '0').slice(0, 8)}
-              options={TOKEN_LIST.filter((t) => t !== from)}
+              balance={Number(wallet.balances[from.symbol] || 0).toLocaleString(undefined, { maximumFractionDigits: 6 })}
+              options={TOKENS.filter((t) => t.symbol !== from.symbol)}
               onToken={setFrom}
             />
 
             <button
               className="flip"
               onClick={() => {
+                if (from.native) return; // ETH output is not supported; keep direction
                 setFrom(to);
                 setTo(from);
               }}
@@ -305,39 +340,42 @@ export default function App() {
             <TokenInput
               label="To (estimated)"
               token={to}
-              amount={output.slice(0, 8)}
+              amount={output}
               readOnly
-              options={TOKEN_LIST.filter((t) => t !== to)}
+              options={OUTPUT_TOKENS.filter((t) => t.symbol !== to.symbol)}
               onToken={setTo}
             />
 
+            {sameToken && <p style={{ color: '#ff9b9b', fontSize: '12px' }}>Pick two different tokens.</p>}
+
             <div className="settings">
               <div className="panel-title">
-                Router & slippage <Settings size={15} />
+                Approved aggregators & slippage <Settings size={15} />
               </div>
 
-              {quotes.length > 0 && (
+              {quoteRes && quoteRes.quotes.length > 0 && (
                 <div className="router-list">
-                  {quotes.map((q) => (
+                  {quoteRes.quotes.map((q) => (
                     <button
                       key={q.routerId}
                       onClick={() => setSelectedQuote(q)}
                       className={selectedQuote?.routerId === q.routerId ? 'selected' : ''}
                     >
-                      <span>◌</span>
+                      <span>{q.isBestRate ? '★' : '◌'}</span>
                       <b>
-                        {ROUTERS.find((r) => r.id === q.routerId)?.name}
+                        {q.routerName}
                         <small>
-                          {q.priceImpactPct?.toFixed(2)}% impact · {q.virtueScore}/100
+                          {fmt(q.expectedOutput, to.decimals)} {to.symbol}
+                          {q.via ? ` · via ${q.via}` : ''}
                         </small>
                       </b>
-                      <em>Gas: {q.gasCostEth?.toFixed(6)} ETH</em>
+                      <em>{q.gasUsd !== undefined ? `Gas ≈ $${q.gasUsd.toFixed(3)}` : 'Gas: wallet estimate'}</em>
                     </button>
                   ))}
                 </div>
               )}
 
-              {fetching && <p style={{ color: '#d3ad52', fontSize: '12px' }}>Fetching quotes...</p>}
+              {fetching && <p style={{ color: '#d3ad52', fontSize: '12px' }}>Fetching quotes from approved aggregators…</p>}
               {quoteError && <p style={{ color: '#ff9b9b', fontSize: '12px' }}>⚠ {quoteError}</p>}
 
               <div className="slippage">
@@ -345,22 +383,32 @@ export default function App() {
                   Slippage tolerance <CircleHelp size={13} />
                 </span>
                 <label>
-                  <input value={slippage} onChange={(e) => setSlippage(e.target.value)} />
+                  <input value={slippage} onChange={(e) => setSlippage(e.target.value.replace(/[^0-9.]/g, ''))} />
                   {' %'}
                 </label>
               </div>
             </div>
 
+            {quoteRes && (
+              <div className="fee">
+                <span>Bushido fee ({(quoteRes.feeBps / 100).toFixed(2)}%)</span>
+                <b>
+                  {fmt(quoteRes.feeAmount, from.decimals)} {from.native ? 'WETH' : from.symbol}
+                </b>
+              </div>
+            )}
             {selectedQuote && (
               <div className="fee">
-                <span>Network fee (estimated)</span>
-                <b>${selectedQuote.gasCostEth?.toFixed(4)}</b>
+                <span>Minimum received</span>
+                <b>
+                  {fmt(selectedQuote.minOutput, to.decimals)} {to.symbol}
+                </b>
               </div>
             )}
 
             <button
               className="primary"
-              disabled={!canSwap || loading || fetching}
+              disabled={wallet.address ? !canSwap || loading || fetching : false}
               onClick={() => (wallet.address ? setReview(true) : wallet.connect())}
             >
               {loading ? (
@@ -375,56 +423,79 @@ export default function App() {
               <ArrowDownUp size={17} />
             </button>
             <p className="safe">
-              <ShieldCheck size={14} /> Your wallet confirms every transaction.
+              <ShieldCheck size={14} /> You approve the Bushido router only; it enforces your minimum output.
             </p>
           </section>
         </div>
 
         <footer>
-          Production mode: Live quotes, real wallet state, audited contract calls. Always verify tx details before signing.
+          Unaudited contracts. Swaps run through {short(BUSHIDO_ROUTER)} on Base; always verify transaction details before signing.
         </footer>
       </section>
 
-      {review && (
+      {review && selectedQuote && (
         <div className="modal">
           <div className="modal-card">
-            <button className="modal-close" onClick={() => setReview(false)}>
+            <button className="modal-close" onClick={closeReview}>
               <X />
             </button>
             <p className="eyebrow">REVIEW TRADE</p>
             <h2>
-              {amount} {from.symbol} <span>→</span> {output.slice(0, 8)} {to.symbol}
+              {amount} {from.symbol} <span>→</span> {output} {to.symbol}
             </h2>
 
             <div className="review-lines">
               <p>
-                <span>Route</span>
-                <b>{ROUTERS.find((r) => r.id === selectedQuote?.routerId)?.name}</b>
+                <span>Executed by</span>
+                <b>Bushido router {short(BUSHIDO_ROUTER)}</b>
               </p>
               <p>
-                <span>Estimated value</span>
-                <b>${(numeric * from.price).toLocaleString()}</b>
+                <span>Aggregator</span>
+                <b>
+                  {selectedQuote.routerName}
+                  {selectedQuote.via ? ` (${selectedQuote.via})` : ''}
+                </b>
+              </p>
+              <p>
+                <span>Bushido fee</span>
+                <b>
+                  {quoteRes ? `${(quoteRes.feeBps / 100).toFixed(2)}% → ${short(quoteRes.treasury)}` : '—'}
+                </b>
+              </p>
+              <p>
+                <span>Minimum received</span>
+                <b>
+                  {fmt(selectedQuote.minOutput, to.decimals)} {to.symbol}
+                </b>
               </p>
               <p>
                 <span>Max slippage</span>
-                <b>{slippage}%</b>
+                <b>{slippagePct}%</b>
               </p>
               <p>
-                <span>Price impact</span>
-                <b>{selectedQuote?.priceImpactPct?.toFixed(2)}%</b>
-              </p>
-              <p>
-                <span>Virtue score</span>
-                <b>{selectedQuote?.virtueScore}/100</b>
+                <span>Transactions</span>
+                <b>{from.native ? 'wrap + approve + swap' : 'approve (if needed) + swap'}</b>
               </p>
             </div>
 
+            {txStatus === 'pending' && step && (
+              <p style={{ color: '#d3ad52', fontSize: '13px' }}>
+                <LoaderCircle className="spin" size={14} /> {step}
+              </p>
+            )}
+
             {txStatus === 'success' && (
               <div className="done">
-                <Check size={20} /> Transaction confirmed on chain.
+                <Check size={20} /> Swap confirmed on Base.
+                {result && (
+                  <span style={{ display: 'block', marginTop: '6px' }}>
+                    Received {fmt(result.amountOut, to.decimals)} {to.symbol} · fee {fmt(result.feePaid, from.decimals)}{' '}
+                    {from.native ? 'WETH' : from.symbol}
+                  </span>
+                )}
                 {txHash && (
                   <a
-                    href={`https://basescan.org/tx/${txHash}`}
+                    href={`${EXPLORER}/tx/${txHash}`}
                     target="_blank"
                     rel="noreferrer"
                     style={{ display: 'block', marginTop: '8px', color: '#d3ad52' }}
@@ -441,19 +512,23 @@ export default function App() {
               </div>
             )}
 
-            {!txStatus && (
+            {(!txStatus || txStatus === 'error') && (
               <button className="primary" disabled={loading} onClick={executeRoute}>
                 {loading ? (
                   <>
                     <LoaderCircle className="spin" /> Awaiting signature…
                   </>
+                ) : txStatus === 'error' ? (
+                  'Try again'
                 ) : (
-                  'Sign transaction'
+                  'Sign transactions'
                 )}
               </button>
             )}
 
-            <small className="disclaimer">You will be prompted to sign a transaction. No gas or funds are used until you approve.</small>
+            <small className="disclaimer">
+              Your wallet asks you to confirm each step. Quotes expire quickly — if a swap fails, refresh the quote.
+            </small>
           </div>
         </div>
       )}
