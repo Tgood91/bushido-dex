@@ -1,7 +1,7 @@
 # Bushido DEX
 
 Swap interface for Base mainnet where **every trade executes through the Bushido router**
-[`0x7779991a19691653ea8AF57DCF8a5A5e96315844`](https://basescan.org/address/0x7779991a19691653ea8AF57DCF8a5A5e96315844#code).
+[`0x99977791B2634b669967CeDe05D213fe555b3546`](https://basescan.org/address/0x99977791B2634b669967CeDe05D213fe555b3546#code).
 The router controls which aggregators may be used (`setRouterApproval`), charges the
 virtue-discounted protocol fee, and enforces the user's minimum output on-chain.
 
@@ -24,15 +24,19 @@ Native ETH input is wrapped to WETH first (the Base router is ERC-20 only); outp
 
 ## Aggregators
 
-| Aggregator | Approved on router | Quote source | Notes |
-|---|---|---|---|
-| LI.FI Diamond | ✅ | `li.quest` public API | Works without a key |
-| OpenOcean V2 | ✅ | `open-api.openocean.finance` | May be geo/bot-blocked from some hosts |
-| 1inch v6 | ✅ | `api.1inch.dev` | Requires `ONEINCH_API_KEY` |
-| 0x v1 | ✅ | — | Deprecated API, not quoted |
+All 7 are baked into the router and approved on-chain; the relay quotes whichever respond.
 
-To add or remove an aggregator, the router owner calls `setRouterApproval(address, bool)`; the interface
-picks up the change automatically on the next quote.
+| Aggregator | Quote API | Key needed |
+|---|---|---|
+| Velora (ParaSwap) | api.paraswap.io | no |
+| KyberSwap | aggregator-api.kyberswap.com | no |
+| LI.FI | li.quest | no (LIFI_API_KEY optional) |
+| Odos | api.odos.xyz | no (blocked from some hosts) |
+| OpenOcean | open-api.openocean.finance | no (blocked from some hosts) |
+| 1inch | api.1inch.dev | ONEINCH_API_KEY |
+| 0x (AllowanceHolder) | api.0x.org | ZEROX_API_KEY |
+
+Native ETH can be sold directly (sent as msg.value); ETH output is not enabled yet (use WETH).
 
 ## Local setup
 

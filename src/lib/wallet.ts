@@ -10,7 +10,7 @@ import {
   type EIP1193Provider,
 } from 'viem';
 import { base } from 'viem/chains';
-import { BUSHIDO_ROUTER, ERC20_ABI, ROUTER_ABI, RPC_URL, WETH, type Token } from './bushido';
+import { BUSHIDO_ROUTER, ERC20_ABI, NATIVE, ROUTER_ABI, RPC_URL, type Token } from './bushido';
 
 declare global {
   interface Window {
@@ -68,17 +68,6 @@ export async function getBalance(owner: `0x${string}`, token: Token): Promise<st
   return formatUnits(raw, token.decimals);
 }
 
-/** Wraps native ETH into WETH if the user's WETH balance is short of `amount`. */
-export async function wrapEthIfNeeded(owner: `0x${string}`, amount: bigint): Promise<`0x${string}` | undefined> {
-  const have = await publicClient.readContract({ address: WETH, abi: ERC20_ABI, functionName: 'balanceOf', args: [owner] });
-  if (have >= amount) return undefined;
-  const hash = await walletClient().writeContract({
-    account: owner, address: WETH, abi: ERC20_ABI, functionName: 'deposit', value: amount - have, chain: base,
-  });
-  await publicClient.waitForTransactionReceipt({ hash });
-  return hash;
-}
-
 /** Approves the Bushido router (never the aggregator) for exactly `amount` if needed. */
 export async function ensureRouterAllowance(owner: `0x${string}`, token: `0x${string}`, amount: bigint) {
   const current = await publicClient.readContract({
@@ -101,6 +90,7 @@ function explain(e: unknown): string {
       if (name === 'RouterNotApproved') return 'This aggregator is not approved on the Bushido router.';
       if (name === 'Expired') return 'Quote expired. Refresh and try again.';
       if (name === 'EnforcedPause') return 'The Bushido router is paused.';
+      if (name === 'InvalidMsgValue') return 'ETH amount mismatch. Refresh the quote and try again.';
       if (name === 'ExternalSwapFailed') return 'The aggregator rejected the route (quote likely stale). Refresh and retry.';
       if (name) return `Router reverted: ${name}`;
     }
@@ -111,7 +101,7 @@ function explain(e: unknown): string {
 
 export type SwapResult = { hash: `0x${string}`; amountOut: bigint; feePaid: bigint };
 
-/** Simulates, then sends BushidoRouter.executeExternalSwap and decodes the result event. */
+/** Simulates, then sends BushidoRouter.executeSwap (native ETH input is sent as msg.value). */
 export async function swapThroughBushido(p: {
   owner: `0x${string}`;
   aggregator: `0x${string}`;
@@ -123,14 +113,15 @@ export async function swapThroughBushido(p: {
 }): Promise<SwapResult> {
   const deadline = BigInt(Math.floor(Date.now() / 1000) + 600);
   const args = [p.aggregator, p.tokenIn, p.tokenOut, p.amountIn, p.minAmountOut, p.owner, deadline, p.calldata] as const;
+  const value = p.tokenIn.toLowerCase() === NATIVE ? p.amountIn : 0n;
   try {
     const { request } = await publicClient.simulateContract({
-      account: p.owner, address: BUSHIDO_ROUTER, abi: ROUTER_ABI, functionName: 'executeExternalSwap', args,
+      account: p.owner, address: BUSHIDO_ROUTER, abi: ROUTER_ABI, functionName: 'executeSwap', args, value,
     });
     const hash = await walletClient().writeContract(request);
     const receipt = await publicClient.waitForTransactionReceipt({ hash });
     if (receipt.status !== 'success') throw new Error(`Swap transaction reverted (${hash})`);
-    const [ev] = parseEventLogs({ abi: ROUTER_ABI, logs: receipt.logs, eventName: 'ExternalSwapExecuted' });
+    const [ev] = parseEventLogs({ abi: ROUTER_ABI, logs: receipt.logs, eventName: 'AggregatorSwapExecuted' });
     return { hash, amountOut: ev?.args.amountOut ?? 0n, feePaid: ev?.args.feePaid ?? 0n };
   } catch (e) {
     throw new Error(explain(e));

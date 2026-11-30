@@ -16,7 +16,7 @@ import {
 import { formatUnits, parseUnits } from 'viem';
 import { useWallet } from './lib/useWallet';
 import { getQuotes, type Quote, type QuoteResponse } from './lib/router';
-import { ensureRouterAllowance, swapThroughBushido, wrapEthIfNeeded } from './lib/wallet';
+import { ensureRouterAllowance, swapThroughBushido } from './lib/wallet';
 import { AGGREGATORS, BUSHIDO_ROUTER, EXPLORER, TOKENS, type Token } from './lib/bushido';
 import { VIRTUES } from './lib/virtue';
 import './styles.css';
@@ -27,7 +27,7 @@ const fmt = (raw: string | bigint | undefined, decimals: number, digits = 6) => 
   const n = Number(formatUnits(BigInt(raw), decimals));
   return n.toLocaleString(undefined, { maximumFractionDigits: digits });
 };
-// The Base router is ERC-20 only: native ETH can be sold (auto-wrapped) but output is WETH.
+// Native ETH can be sold directly; ETH output is not enabled yet (choose WETH).
 const OUTPUT_TOKENS = TOKENS.filter((t) => !t.native);
 
 function Badge({ token }: { token: Token }) {
@@ -92,8 +92,8 @@ function TokenInput({
 
 export default function App() {
   const wallet = useWallet();
-  const [from, setFrom] = useState<Token>(TOKENS[0]); // USDC
-  const [to, setTo] = useState<Token>(TOKENS[2]); // WETH
+  const [from, setFrom] = useState<Token>(TOKENS[0]); // ETH
+  const [to, setTo] = useState<Token>(TOKENS[1]); // USDC
   const [amount, setAmount] = useState('');
   const [slippage, setSlippage] = useState('0.50');
   const [review, setReview] = useState(false);
@@ -170,12 +170,10 @@ export default function App() {
     setTxError('');
     setResult(null);
     try {
-      if (from.native) {
-        setStep('Wrapping ETH → WETH…');
-        await wrapEthIfNeeded(wallet.address, amountIn);
+      if (!from.native) {
+        setStep(`Approving ${from.symbol} for the Bushido router…`);
+        await ensureRouterAllowance(wallet.address, from.address, amountIn);
       }
-      setStep(`Approving ${from.native ? 'WETH' : from.symbol} for the Bushido router…`);
-      await ensureRouterAllowance(wallet.address, from.address, amountIn);
       setStep(`Swapping through the Bushido router via ${selectedQuote.routerName}…`);
       const r = await swapThroughBushido({
         owner: wallet.address,
@@ -393,7 +391,7 @@ export default function App() {
               <div className="fee">
                 <span>Bushido fee ({(quoteRes.feeBps / 100).toFixed(2)}%)</span>
                 <b>
-                  {fmt(quoteRes.feeAmount, from.decimals)} {from.native ? 'WETH' : from.symbol}
+                  {fmt(quoteRes.feeAmount, from.decimals)} {from.symbol}
                 </b>
               </div>
             )}
@@ -474,7 +472,7 @@ export default function App() {
               </p>
               <p>
                 <span>Transactions</span>
-                <b>{from.native ? 'wrap + approve + swap' : 'approve (if needed) + swap'}</b>
+                <b>{from.native ? 'swap (ETH sent with the transaction)' : 'approve (if needed) + swap'}</b>
               </p>
             </div>
 
@@ -490,7 +488,7 @@ export default function App() {
                 {result && (
                   <span style={{ display: 'block', marginTop: '6px' }}>
                     Received {fmt(result.amountOut, to.decimals)} {to.symbol} · fee {fmt(result.feePaid, from.decimals)}{' '}
-                    {from.native ? 'WETH' : from.symbol}
+                    {from.symbol}
                   </span>
                 )}
                 {txHash && (

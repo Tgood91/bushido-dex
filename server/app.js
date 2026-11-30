@@ -1,96 +1,157 @@
 // Bushido quote relay.
-// Reads the live Bushido router (allowlist, fee, virtue score) and asks ONLY the aggregators the
-// router has approved for a quote whose sender and receiver are the Bushido router itself.
-// The browser then calls BushidoRouter.executeExternalSwap with the returned calldata.
+// Reads the live BushidoBaseAggregatorRouter (allowlist, effective fee, pause) and asks ONLY the
+// aggregators the router has approved for a quote whose sender and receiver are the router itself.
+// The browser then calls BushidoRouter.executeSwap with the returned calldata.
 import express from 'express';
 import { createPublicClient, http, getAddress, isAddress } from 'viem';
 import { base } from 'viem/chains';
 
 const RPC_URL = process.env.BASE_RPC_URL || 'https://mainnet.base.org';
-const BUSHIDO_ROUTER = '0x7779991a19691653ea8AF57DCF8a5A5e96315844';
+const BUSHIDO_ROUTER = '0x99977791B2634b669967CeDe05D213fe555b3546';
+const NATIVE = '0x0000000000000000000000000000000000000000';
+const EEEE = '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE';
 const AGGREGATORS = {
-  '1inch': { name: '1inch v6', address: '0x111111125421cA6dc452d289314280a0f8842A65' },
-  lifi: { name: 'LI.FI Diamond', address: '0x1231DEB6f5749EF6cE6943a275A1D3E7486F4EaE' },
-  openocean: { name: 'OpenOcean V2', address: '0x6352a56caadC4F1E25CD6c75970Fa768A3304e64' },
-  '0x': { name: '0x v1 (legacy)', address: '0xDef1C0ded9bec7F1a1670819833240f027b25EfF' },
+  lifi: { name: 'LI.FI', address: '0x1231DEB6f5749EF6cE6943a275A1D3E7486F4EaE' },
+  kyberswap: { name: 'KyberSwap', address: '0x6131B5fae19EA4f9D964eAc0408E4408b66337b5' },
+  velora: { name: 'Velora (ParaSwap)', address: '0x6A000F20005980200259B80c5102003040001068' },
+  odos: { name: 'Odos', address: '0x19cEeAd7105607Cd444F5ad10dd51356436095a1' },
+  openocean: { name: 'OpenOcean', address: '0x6352a56caadC4F1E25CD6c75970Fa768A3304e64' },
+  '1inch': { name: '1inch', address: '0x111111125421cA6dc452d289314280a0f8842A65' },
+  '0x': { name: '0x', address: '0x0000000000001fF3684f28c67538d4D072C22734' },
 };
 const ROUTER_ABI = [
   { type: 'function', name: 'isRouterApproved', stateMutability: 'view', inputs: [{ type: 'address' }], outputs: [{ type: 'bool' }] },
-  { type: 'function', name: 'baseFeeBps', stateMutability: 'view', inputs: [], outputs: [{ type: 'uint256' }] },
-  { type: 'function', name: 'virtueRegistry', stateMutability: 'view', inputs: [], outputs: [{ type: 'address' }] },
+  { type: 'function', name: 'effectiveFeeBps', stateMutability: 'view', inputs: [{ type: 'address' }], outputs: [{ type: 'uint256' }] },
   { type: 'function', name: 'treasury', stateMutability: 'view', inputs: [], outputs: [{ type: 'address' }] },
   { type: 'function', name: 'paused', stateMutability: 'view', inputs: [], outputs: [{ type: 'bool' }] },
 ];
-const REGISTRY_ABI = [
-  { type: 'function', name: 'getVirtueScore', stateMutability: 'view', inputs: [{ type: 'address' }], outputs: [{ type: 'uint256' }] },
-];
-const ZERO = '0x0000000000000000000000000000000000000000';
+const ERC20_DECIMALS = [{ type: 'function', name: 'decimals', stateMutability: 'view', inputs: [], outputs: [{ type: 'uint8' }] }];
 
 const client = createPublicClient({ chain: base, transport: http(RPC_URL) });
 const read = (functionName, args = []) => client.readContract({ address: BUSHIDO_ROUTER, abi: ROUTER_ABI, functionName, args });
 const same = (a, b) => typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
+const isNative = (t) => same(t, NATIVE);
+const decimalsOf = async (t) => (isNative(t) ? 18 : Number(await client.readContract({ address: t, abi: ERC20_DECIMALS, functionName: 'decimals' })));
 
-/** Mirrors BushidoUpgradeableRouter._calculateVirtueFee exactly. */
 async function routerState(user) {
-  const [baseFee, registry, treasury, paused] = await Promise.all([read('baseFeeBps'), read('virtueRegistry'), read('treasury'), read('paused')]);
-  let effBps = baseFee;
-  if (baseFee > 0n && registry !== ZERO && user !== ZERO) {
-    const code = await client.getCode({ address: registry });
-    if (code && code !== '0x') {
-      const score = await client.readContract({ address: registry, abi: REGISTRY_ABI, functionName: 'getVirtueScore', args: [user] });
-      const discount = score > 100n ? 100n : score;
-      effBps = baseFee - (baseFee * discount) / 100n;
-    }
-  }
+  const [feeBps, treasury, paused] = await Promise.all([read('effectiveFeeBps', [user]), read('treasury'), read('paused')]);
   const approved = {};
   await Promise.all(Object.entries(AGGREGATORS).map(async ([id, a]) => { approved[id] = await read('isRouterApproved', [a.address]); }));
-  return { effBps, treasury, paused, approved };
+  return { feeBps, treasury, paused, approved };
 }
 
-async function getJson(url, headers = {}) {
-  const r = await fetch(url, { headers: { accept: 'application/json', ...headers } });
+async function http_(url, { method = 'GET', headers = {}, body } = {}) {
+  const r = await fetch(url, {
+    method, headers: { accept: 'application/json', ...(body ? { 'content-type': 'application/json' } : {}), ...headers },
+    body: body ? JSON.stringify(body) : undefined,
+  });
   const text = await r.text();
-  if (!r.ok) throw new Error(`HTTP ${r.status}: ${text.slice(0, 160)}`);
+  if (!r.ok) throw new Error(`HTTP ${r.status}: ${text.slice(0, 140)}`);
   return JSON.parse(text);
 }
+const applySlippage = (amount, pct) => (BigInt(amount) * BigInt(Math.round((100 - pct) * 100))) / 10000n;
 
-// Each quoter returns { expectedOutput, minOutput, to, data, value, gasUsd?, via?, spender? }.
+// Each quoter returns { expectedOutput, minOutput, to, data, value, gasUsd?, via?, spender? } for `net` input.
 const QUOTERS = {
   async lifi({ tokenIn, tokenOut, net, slippagePct }) {
     const q = new URLSearchParams({
       fromChain: '8453', toChain: '8453', fromToken: tokenIn, toToken: tokenOut, fromAmount: net.toString(),
-      fromAddress: BUSHIDO_ROUTER, toAddress: BUSHIDO_ROUTER, slippage: String(slippagePct / 100),
+      fromAddress: BUSHIDO_ROUTER, toAddress: BUSHIDO_ROUTER, slippage: String(slippagePct / 100), integrator: 'bushido',
     });
     const headers = process.env.LIFI_API_KEY ? { 'x-lifi-api-key': process.env.LIFI_API_KEY } : {};
-    const j = await getJson(`https://li.quest/v1/quote?${q}`, headers);
+    const j = await http_(`https://li.quest/v1/quote?${q}`, { headers });
     const gasUsd = (j.estimate?.gasCosts || []).reduce((s, g) => s + Number(g.amountUSD || 0), 0);
     return {
       expectedOutput: j.estimate.toAmount, minOutput: j.estimate.toAmountMin, to: j.transactionRequest.to,
       data: j.transactionRequest.data, value: j.transactionRequest.value, gasUsd, via: j.toolDetails?.name || j.tool,
-      spender: j.estimate.approvalAddress,
+      spender: isNative(tokenIn) ? undefined : j.estimate.approvalAddress,
+    };
+  },
+  async kyberswap({ tokenIn, tokenOut, net, slippagePct }) {
+    const base_ = 'https://aggregator-api.kyberswap.com/base/api/v1';
+    const h = { 'x-client-id': 'bushido-dex' };
+    const ti = isNative(tokenIn) ? EEEE : tokenIn, to = isNative(tokenOut) ? EEEE : tokenOut;
+    const r = await http_(`${base_}/routes?${new URLSearchParams({ tokenIn: ti, tokenOut: to, amountIn: net.toString() })}`, { headers: h });
+    if (r.code !== 0) throw new Error(r.message || `code ${r.code}`);
+    const b = await http_(`${base_}/route/build`, {
+      method: 'POST', headers: h,
+      body: { routeSummary: r.data.routeSummary, sender: BUSHIDO_ROUTER, recipient: BUSHIDO_ROUTER, slippageTolerance: Math.round(slippagePct * 100), source: 'bushido-dex' },
+    });
+    if (b.code !== 0) throw new Error(b.message || `code ${b.code}`);
+    return {
+      expectedOutput: b.data.amountOut, minOutput: applySlippage(b.data.amountOut, slippagePct).toString(),
+      to: b.data.routerAddress, data: b.data.data, value: b.data.transactionValue ?? (isNative(tokenIn) ? net.toString() : '0'),
+      gasUsd: Number(b.data.gasUsd || 0) || undefined, via: 'KyberSwap',
+    };
+  },
+  async velora({ tokenIn, tokenOut, net, slippagePct }) {
+    const [di, dout] = await Promise.all([decimalsOf(tokenIn), decimalsOf(tokenOut)]);
+    const ti = isNative(tokenIn) ? EEEE : tokenIn, to = isNative(tokenOut) ? EEEE : tokenOut;
+    const p = await http_(`https://api.paraswap.io/prices?${new URLSearchParams({
+      srcToken: ti, destToken: to, amount: net.toString(), srcDecimals: String(di), destDecimals: String(dout),
+      side: 'SELL', network: '8453', userAddress: BUSHIDO_ROUTER, version: '6.2', partner: 'bushido',
+    })}`);
+    const pr = p.priceRoute;
+    const tx = await http_('https://api.paraswap.io/transactions/8453?ignoreChecks=true', {
+      method: 'POST',
+      body: {
+        srcToken: ti, destToken: to, srcAmount: pr.srcAmount, slippage: Math.round(slippagePct * 100), priceRoute: pr,
+        userAddress: BUSHIDO_ROUTER, receiver: BUSHIDO_ROUTER, srcDecimals: di, destDecimals: dout, partner: 'bushido',
+      },
+    });
+    return {
+      expectedOutput: pr.destAmount, minOutput: applySlippage(pr.destAmount, slippagePct).toString(), to: tx.to,
+      data: tx.data, value: tx.value, gasUsd: Number(pr.gasCostUSD || 0) || undefined, via: 'Velora',
+      spender: isNative(tokenIn) ? undefined : pr.tokenTransferProxy,
+    };
+  },
+  async odos({ tokenIn, tokenOut, net, slippagePct }) {
+    const q = await http_('https://api.odos.xyz/sor/quote/v2', {
+      method: 'POST',
+      body: {
+        chainId: 8453, inputTokens: [{ tokenAddress: tokenIn, amount: net.toString() }],
+        outputTokens: [{ tokenAddress: tokenOut, proportion: 1 }], userAddr: BUSHIDO_ROUTER, slippageLimitPercent: slippagePct,
+        disableRFQs: true, compact: true,
+      },
+    });
+    const a = await http_('https://api.odos.xyz/sor/assemble', { method: 'POST', body: { userAddr: BUSHIDO_ROUTER, pathId: q.pathId, simulate: false } });
+    const out = a.outputTokens?.[0]?.amount || q.outAmounts[0];
+    return {
+      expectedOutput: out, minOutput: applySlippage(out, slippagePct).toString(), to: a.transaction.to,
+      data: a.transaction.data, value: a.transaction.value, gasUsd: Number(q.gasEstimateValue || 0) || undefined, via: 'Odos',
     };
   },
   async openocean({ tokenIn, tokenOut, net, slippagePct }) {
     const gasPrice = await client.getGasPrice();
-    const q = new URLSearchParams({
-      inTokenAddress: tokenIn, outTokenAddress: tokenOut, amountDecimals: net.toString(),
-      gasPriceDecimals: gasPrice.toString(), slippage: String(slippagePct), account: BUSHIDO_ROUTER,
-    });
-    const j = await getJson(`https://open-api.openocean.finance/v4/8453/swap?${q}`);
+    const ti = isNative(tokenIn) ? EEEE : tokenIn, to = isNative(tokenOut) ? EEEE : tokenOut;
+    const j = await http_(`https://open-api.openocean.finance/v4/8453/swap?${new URLSearchParams({
+      inTokenAddress: ti, outTokenAddress: to, amountDecimals: net.toString(), gasPriceDecimals: gasPrice.toString(),
+      slippage: String(slippagePct), account: BUSHIDO_ROUTER,
+    })}`);
     if (j.code !== 200) throw new Error(j.error || j.message || `code ${j.code}`);
     const d = j.data;
     return { expectedOutput: d.outAmount, minOutput: d.minOutAmount, to: d.to, data: d.data, value: d.value, via: 'OpenOcean' };
   },
   async '1inch'({ tokenIn, tokenOut, net, slippagePct }) {
     if (!process.env.ONEINCH_API_KEY) throw new Error('ONEINCH_API_KEY not set on the server');
-    const q = new URLSearchParams({
-      src: tokenIn, dst: tokenOut, amount: net.toString(), from: BUSHIDO_ROUTER, origin: BUSHIDO_ROUTER,
+    const ti = isNative(tokenIn) ? EEEE : tokenIn, to = isNative(tokenOut) ? EEEE : tokenOut;
+    const j = await http_(`https://api.1inch.dev/swap/v6.0/8453/swap?${new URLSearchParams({
+      src: ti, dst: to, amount: net.toString(), from: BUSHIDO_ROUTER, origin: BUSHIDO_ROUTER,
       receiver: BUSHIDO_ROUTER, slippage: String(slippagePct), disableEstimate: 'true',
-    });
-    const j = await getJson(`https://api.1inch.dev/swap/v6.0/8453/swap?${q}`, { Authorization: `Bearer ${process.env.ONEINCH_API_KEY}` });
-    const exp = BigInt(j.dstAmount);
-    const min = (exp * BigInt(Math.round((100 - slippagePct) * 100))) / 10000n;
-    return { expectedOutput: j.dstAmount, minOutput: min.toString(), to: j.tx.to, data: j.tx.data, value: j.tx.value, via: '1inch' };
+    })}`, { headers: { Authorization: `Bearer ${process.env.ONEINCH_API_KEY}` } });
+    return { expectedOutput: j.dstAmount, minOutput: applySlippage(j.dstAmount, slippagePct).toString(), to: j.tx.to, data: j.tx.data, value: j.tx.value, via: '1inch' };
+  },
+  async '0x'({ tokenIn, tokenOut, net, slippagePct }) {
+    if (!process.env.ZEROX_API_KEY) throw new Error('ZEROX_API_KEY not set on the server');
+    const ti = isNative(tokenIn) ? EEEE : tokenIn, to = isNative(tokenOut) ? EEEE : tokenOut;
+    const j = await http_(`https://api.0x.org/swap/allowance-holder/quote?${new URLSearchParams({
+      chainId: '8453', sellToken: ti, buyToken: to, sellAmount: net.toString(), taker: BUSHIDO_ROUTER,
+      slippageBps: String(Math.round(slippagePct * 100)),
+    })}`, { headers: { '0x-api-key': process.env.ZEROX_API_KEY, '0x-version': 'v2' } });
+    return {
+      expectedOutput: j.buyAmount, minOutput: j.minBuyAmount, to: j.transaction.to, data: j.transaction.data,
+      value: j.transaction.value, via: '0x', spender: isNative(tokenIn) ? undefined : j.issues?.allowance?.spender || j.transaction.to,
+    };
   },
 };
 
@@ -102,17 +163,19 @@ app.get('/api/health', (_req, res) => res.json({ status: 'ok', network: 'Base', 
 app.post('/api/router/quotes', async (req, res) => {
   try {
     const { tokenIn, tokenOut, amountIn, user, slippagePct } = req.body || {};
-    if (!isAddress(tokenIn || '') || !isAddress(tokenOut || '') || !/^\d+$/.test(String(amountIn || ''))) {
+    if (!isAddress(tokenIn || '', { strict: false }) || !isAddress(tokenOut || '', { strict: false }) || !/^\d+$/.test(String(amountIn || ''))) {
       return res.status(400).json({ error: 'tokenIn, tokenOut (addresses) and amountIn (base units) are required' });
     }
     if (same(tokenIn, tokenOut)) return res.status(400).json({ error: 'tokenIn and tokenOut must differ' });
+    if (isNative(tokenOut)) return res.status(400).json({ error: 'Native ETH output is not enabled yet; choose WETH' });
     const amount = BigInt(amountIn);
     if (amount === 0n) return res.status(400).json({ error: 'amountIn must be > 0' });
     const slip = Math.min(Math.max(Number(slippagePct) || 0.5, 0.05), 5);
-    const who = isAddress(user || '') ? getAddress(user) : ZERO;
+    const who = isAddress(user || '', { strict: false }) ? getAddress(user) : NATIVE;
 
     const st = await routerState(who);
-    const fee = (amount * st.effBps) / 10000n;
+    // Mirrors BushidoBaseAggregatorRouter._executeSwap: fee = amountIn * effectiveFeeBps / 10_000.
+    const fee = (amount * st.feeBps) / 10000n;
     const net = amount - fee;
     const args = { tokenIn: getAddress(tokenIn), tokenOut: getAddress(tokenOut), net, slippagePct: slip };
 
@@ -125,7 +188,8 @@ app.post('/api/router/quotes', async (req, res) => {
         // Safety: the router only approves and calls the allowlisted aggregator itself.
         if (!same(q.to, AGGREGATORS[id].address)) throw new Error(`quote targets ${q.to}, not the approved aggregator`);
         if (q.spender && !same(q.spender, AGGREGATORS[id].address)) throw new Error(`quote needs allowance for ${q.spender}`);
-        if (q.value && BigInt(q.value) !== 0n) throw new Error('quote requires native value; router is ERC-20 only');
+        const value = BigInt(q.value || 0);
+        if (isNative(tokenIn) ? value !== net : value !== 0n) throw new Error(`unexpected native value ${value}`);
         if (!q.minOutput || BigInt(q.minOutput) === 0n) throw new Error('quote has no minimum output');
         quotes.push({
           routerId: id, routerName: AGGREGATORS[id].name, aggregator: AGGREGATORS[id].address,
@@ -140,7 +204,7 @@ app.post('/api/router/quotes', async (req, res) => {
     if (quotes[0]) quotes[0].isBestRate = true;
 
     res.json({
-      router: BUSHIDO_ROUTER, treasury: st.treasury, paused: st.paused, feeBps: Number(st.effBps),
+      router: BUSHIDO_ROUTER, treasury: st.treasury, paused: st.paused, feeBps: Number(st.feeBps),
       feeAmount: fee.toString(), netAmount: net.toString(), approved: st.approved, quotes, errors,
     });
   } catch (error) {
