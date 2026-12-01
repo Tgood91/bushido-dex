@@ -1,191 +1,64 @@
-# Bushido DEX – Reality Mode
+# Bushido DEX
 
-**Production-ready Base chain DEX with live router quotes, real wallet state, audited contract execution.**
+Swap interface for Base mainnet where **every trade executes through the Bushido router**
+[`0x99977791B2634b669967CeDe05D213fe555b3546`](https://basescan.org/address/0x99977791B2634b669967CeDe05D213fe555b3546#code).
+The router controls which aggregators may be used (`setRouterApproval`), charges the
+virtue-discounted protocol fee, and enforces the user's minimum output on-chain.
 
-## Features
+> ⚠️ The Bushido contracts are **unaudited**. Use small amounts.
 
-- **Live Quote Fetching**: Queries 1inch v5 and 0x Protocol APIs in real-time for best execution pricing
-- **Real Wallet State**: Fetches actual token balances via `eth_call` and displays current portfolio
-- **Router Aggregation**: Compares gas costs, price impact, and virtue scores across routers
-- **Virtue Score (BVS)**: Grades execution quality based on Bushido principles
-- **EIP-1193 Wallet**: Rabby-compatible; works with any browser wallet supporting Base network
-- **Audited Contract Calls**: Uses verified router addresses (1inch, 0x, LI.FI) for safe swaps
-- **No Mock Data**: All balances, quotes, and transaction results are live
-- **Vercel Deployment**: Serverless API relay for quote aggregation
+## How a swap works
 
-## Local Setup
+1. **Quote** – the browser posts `{tokenIn, tokenOut, amountIn, user, slippagePct}` to `/api/router/quotes`.
+2. **Router state** – the relay (`server/app.js`) reads the Bushido router on-chain: approved aggregators,
+   `baseFeeBps`, treasury, pause state, and the user's score from the virtue registry. It computes the fee
+   exactly like the contract and quotes only the **net** amount.
+3. **Aggregator quotes** – only aggregators the router has approved are asked, with the Bushido router as
+   sender and receiver. A quote is rejected unless it targets the approved aggregator itself, needs no native
+   value, and has a minimum output.
+4. **Execute** – for ERC-20 input the wallet approves **the Bushido router** (never the aggregator) for the exact amount; native ETH is sent with the swap. The
+   swap is simulated, then `executeSwap(aggregator, tokenIn, tokenOut, amountIn, minOut, user, deadline, calldata)`
+   is sent. The router takes the fee, calls the aggregator, checks `minOut`, and pays the user.
+
+## Aggregators
+
+All 7 are baked into the router and approved on-chain; the relay quotes whichever respond.
+
+| Aggregator | Quote API | Key needed |
+|---|---|---|
+| Velora (ParaSwap) | api.paraswap.io | no |
+| KyberSwap | aggregator-api.kyberswap.com | no |
+| LI.FI | li.quest | no (LIFI_API_KEY optional) |
+| Odos | api.odos.xyz | no (blocked from some hosts) |
+| OpenOcean | open-api.openocean.finance | no (blocked from some hosts) |
+| 1inch | api.1inch.dev | ONEINCH_API_KEY |
+| 0x (AllowanceHolder) | api.0x.org | ZEROX_API_KEY |
+
+Native ETH can be sold directly (sent as msg.value); ETH output is not enabled yet (use WETH).
+
+## Local setup
 
 ```bash
 npm install
-npm run dev
+npm run api   # quote relay on http://localhost:8787
+npm run dev   # Vite on http://localhost:5173 (proxies /api to the relay)
 ```
 
-The app runs on `http://localhost:5173`. Connect your Rabby wallet (or any Base-compatible wallet) to start trading.
+See `.env.example` for optional keys.
 
-## Configuration
+## Deploy (Vercel)
 
-Copy `.env.example` to `.env.local` and customize:
+`vercel.json` builds the Vite app and serves `api/index.js` (the same Express app) for `/api/*`.
+Set `ONEINCH_API_KEY` / `LIFI_API_KEY` in the Vercel project if you have them.
 
-```bash
-VITE_BASE_RPC_URL=https://mainnet.base.org
-VITE_1INCH_API_KEY=your_key_here
-VITE_0X_API_KEY=your_key_here
-```
-
-## How It Works
-
-### Wallet Connection
-
-1. User clicks "Connect Rabby"
-2. App requests `eth_requestAccounts` via EIP-1193
-3. If not on Base, app requests network switch or addition
-4. Real account address and balances are fetched and cached
-
-### Quote Fetching
-
-1. User enters swap amount and token pair
-2. `/api/router/quotes` endpoint queries **live** 1inch and 0x APIs
-3. Quotes are ranked by expected output, gas cost, price impact, and virtue score
-4. User selects router; calldata is returned from the API
-
-### Execution
-
-1. User reviews swap details and signs transaction
-2. For ERC20 input tokens, app first checks allowance and sends `approve()` if needed
-3. App constructs swap transaction with router calldata from the quote
-4. User signs in wallet; transaction is broadcast to Base network
-5. App polls for tx receipt and displays BaseScan link on success
-
-## Security Considerations
-
-- **Private keys never leave the wallet**: All signing happens in browser/wallet extension
-- **No server-side execution**: This app is a frontend/relay; it never holds funds or keys
-- **Verified router contracts**: All router addresses are hardcoded from official sources
-- **Slippage protection**: Built into router calldata from quote API
-- **Deadline checks**: Router contracts enforce tx deadline (typically 20 min)
-
-## Production Checklist
-
-- [ ] Verify router contract addresses on Etherscan
-- [ ] Test approval and swap flow with small amounts first
-- [ ] Configure rate limits on backend API if using custom quote relay
-- [ ] Set up Sentry or similar error tracking
-- [ ] Enable CSP headers on Vercel deployment
-- [ ] Audit smart contract integrations before large-scale launch
-- [ ] Test wallet recovery and fallback RPC failover
-
-## Deployment
-
-1. **Vercel**:
-   ```bash
-   vercel
-   ```
-   The app will build the Vite bundle and deploy the serverless API relay.
-
-2. **GitHub Pages** (frontend only, requires CORS proxy for APIs):
-   ```bash
-   npm run build
-   # Deploy dist/ folder
-   ```
-
-3. **Self-hosted**:
-   ```bash
-   npm run build
-   npm run preview
-   ```
-
-## Architecture
+## Project structure
 
 ```
-bushido-dex/
-├── src/
-│   ├── lib/
-│   │   ├── wallet.ts         # EIP-1193 wallet connection, balance fetching
-│   │   ├── useWallet.ts      # React hook for wallet state
-│   │   ├── router.ts         # Token/router address registry, quote fetching
-│   │   └── virtue.ts         # BVS calculation and virtue definitions
-│   ├── App.tsx               # Main DEX UI component
-│   ├── styles.css            # Tailwind-free responsive styles
-│   └── main.tsx              # Entry point
-├── server/
-│   └── app.ts                # Express app with /api/router/quotes endpoint
-├── api/
-│   └── index.js              # Vercel serverless entrypoint
-├── vite.config.ts
-├── tsconfig.json
-├── vercel.json               # Vercel build and routing config
-└── README.md
+src/lib/bushido.ts   router address, aggregators, tokens (verified addresses + decimals), ABIs
+src/lib/wallet.ts    viem wallet helpers: wrap, approve router, simulate + executeExternalSwap
+src/lib/router.ts    quote client
+server/app.js        quote relay (reads router state, queries approved aggregators)
+server/dev.js        local runner for the relay
+api/index.js         Vercel serverless entrypoint
+contracts/           Bushido V2/V3 DEX Foundry project (unaudited)
 ```
-
-## Virtue Score (BVS)
-
-The score reflects execution quality across five Bushido virtues:
-
-- **Gi (Righteousness)**: Price impact < 1% = high score
-- **Yu (Courage)**: Position sizing matches conviction
-- **Jin (Benevolence)**: Creator fee distribution fairness
-- **Rei (Respect)**: Slippage tolerance and protocol bounds
-- **Makoto (Sincerity)**: Chain clarity and contract verification
-
-Routers are graded by virtue score and recommended in order of best execution quality.
-
-## API Reference
-
-### `POST /api/router/quotes`
-
-Fetch live swap quotes from 1inch and 0x.
-
-**Request**:
-```json
-{
-  "tokenIn": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-  "tokenOut": "0x0000000000000000000000000000000000000000",
-  "amountIn": "1000000000000000000"
-}
-```
-
-**Response**:
-```json
-{
-  "success": true,
-  "quotes": [
-    {
-      "routerId": "1inch",
-      "expectedOutput": "2500000000000000000",
-      "priceImpactPct": 0.12,
-      "gasCostEth": 0.000234,
-      "virtueScore": 92,
-      "isBestRate": true,
-      "calldata": "0x...",
-      "toAddress": "0x111111125421cA6dc452d289314280a0f8842A65"
-    }
-  ]
-}
-```
-
-## Troubleshooting
-
-**"Rabby was not detected"**
-- Install [Rabby Wallet](https://rabby.io) browser extension
-- Or use any wallet supporting EIP-1193 (MetaMask, Coinbase Wallet, etc.)
-
-**"Please switch to Base network"**
-- Your wallet is on a different chain. Click the network button and select Base
-- If Base is not in your wallet, the app will request to add it
-
-**Quote fetch errors**
-- Check 1inch and 0x APIs are accessible (not rate-limited or blocked)
-- Ensure you're on a public Base RPC or configure `VITE_BASE_RPC_URL`
-
-**Transaction failed**
-- Verify you have sufficient gas in ETH
-- Check slippage tolerance; increase if price moved against you
-- Ensure the token pair is available on Base
-
-## Contributing
-
-Pull requests welcome. Please include test cases for new wallet/router integrations.
-
-## License
-
-MIT
